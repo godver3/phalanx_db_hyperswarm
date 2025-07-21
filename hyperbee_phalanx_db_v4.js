@@ -55,6 +55,9 @@ class P2PDBClient {
     this.activeEntriesCount = 0; // Track accurate entry count
     this.countInitialized = false; // Flag to track if initial count is done
     
+    // Tombstone configuration - entries older than 10 days
+    this.tombstoneAgeMs = 10 * 24 * 60 * 60 * 1000; // 10 days in milliseconds
+    
     // Memory management
     this.activeCores = new Map(); // Track active core references
     this.coreCleanupInterval = null;
@@ -82,6 +85,74 @@ class P2PDBClient {
       const timestamp = new Date().toISOString();
       console.log(`[DEBUG ${timestamp}]`, ...args);
     }
+  }
+
+  /**
+   * Check if an entry is expired (older than 10 days)
+   * @param {Object} value - The entry value containing last_modified
+   * @returns {boolean} - True if expired, false if still valid
+   */
+  _isEntryExpired(value) {
+    if (!value || !value.last_modified) {
+      return false; // If no timestamp, don't expire
+    }
+    
+    try {
+      const entryDate = new Date(value.last_modified);
+      const now = new Date();
+      const ageMs = now.getTime() - entryDate.getTime();
+      
+      return ageMs > this.tombstoneAgeMs;
+    } catch (err) {
+      console.error('Error parsing date for expiry check:', value.last_modified, err);
+      return false; // Don't expire if we can't parse the date
+    }
+  }
+
+  /**
+   * Get the cutoff date for tombstoning (10 days ago)
+   * @returns {Date} - The cutoff date
+   */
+  _getTombstoneCutoffDate() {
+    const now = new Date();
+    return new Date(now.getTime() - this.tombstoneAgeMs);
+  }
+
+  /**
+   * Get tombstoning statistics by scanning the database
+   * @returns {Promise<Object>} Statistics about tombstoned vs active entries
+   */
+  async getTombstoningStats() {
+    const stats = {
+      activeEntries: 0,
+      tombstonedEntries: 0,
+      totalEntries: 0,
+      cutoffDate: this._getTombstoneCutoffDate().toISOString(),
+      oldestActiveEntry: null,
+      newestTombstonedEntry: null
+    };
+
+    for await (const { key, value } of this.view.createReadStream()) {
+      stats.totalEntries++;
+      
+      if (this._isEntryExpired(value)) {
+        stats.tombstonedEntries++;
+        if (value && value.last_modified) {
+          if (!stats.newestTombstonedEntry || new Date(value.last_modified) > new Date(stats.newestTombstonedEntry)) {
+            stats.newestTombstonedEntry = value.last_modified;
+          }
+        }
+      } else {
+        stats.activeEntries++;
+        if (value && value.last_modified) {
+          if (!stats.oldestActiveEntry || new Date(value.last_modified) < new Date(stats.oldestActiveEntry)) {
+            stats.oldestActiveEntry = value.last_modified;
+          }
+        }
+      }
+    }
+
+    return stats;
   }
 
   async _clearStorageDirectory() {
@@ -486,6 +557,12 @@ class P2PDBClient {
               // Process batched operations
               for (const op of data.ops) {
                 if (op.type === 'put') {
+                  // Skip expired entries - don't sync entries older than 10 days
+                  if (this._isEntryExpired(op.value)) {
+                    this._debug(`[_updateView] Skipping expired entry during sync: ${op.key}`);
+                    continue; // Skip processing this expired entry
+                  }
+                  
                   if (op.value && op.value.last_modified) {
                       if (!this.lastSync || new Date(op.value.last_modified) > new Date(this.lastSync)) {
                           this.lastSync = op.value.last_modified;
@@ -518,6 +595,13 @@ class P2PDBClient {
               }
             } else if (data.type === 'put') {
               // Process single operation (backward compatibility)
+              
+              // Skip expired entries - don't sync entries older than 10 days
+              if (this._isEntryExpired(data.value)) {
+                this._debug(`[_updateView] Skipping expired single entry during sync: ${data.key}`);
+                continue; // Skip processing this expired entry
+              }
+              
               if (data.value && data.value.last_modified) {
                 if (!this.lastSync || new Date(data.value.last_modified) > new Date(this.lastSync)) {
                     this.lastSync = data.value.last_modified;
@@ -675,14 +759,37 @@ class P2PDBClient {
   }
 
   async get(key) {
-    return this.view.get(key);
+    const result = await this.view.get(key);
+    
+    // Return null for expired entries
+    if (result && result.value && this._isEntryExpired(result.value)) {
+      this._debug(`[get] Entry ${key} is expired, returning null`);
+      return null;
+    }
+    
+    return result;
   }
 
   async list() {
     const entries = [];
+    const cutoffDate = this._getTombstoneCutoffDate();
+    let totalEntries = 0;
+    let expiredEntries = 0;
+    
     for await (const { key, value } of this.view.createReadStream()) {
+      totalEntries++;
+      
+      // Skip expired entries
+      if (this._isEntryExpired(value)) {
+        expiredEntries++;
+        this._debug(`[list] Skipping expired entry: ${key}`);
+        continue;
+      }
+      
       entries.push({ key, value });
     }
+    
+    console.log(`[list] Filtered ${expiredEntries}/${totalEntries} expired entries (cutoff: ${cutoffDate.toISOString()})`);
     return entries;
   }
 
@@ -719,17 +826,29 @@ class P2PDBClient {
     }
 
     // If not cached, find it by scanning the view. This can be slow.
-    console.log('Last sync timestamp not cached, scanning view to find it...');
+    console.log('Last sync timestamp not cached, scanning view to find it (excluding expired entries)...');
     let mostRecent = null;
+    let scannedCount = 0;
+    let expiredCount = 0;
+    
     for await (const { value } of this.view.createReadStream()) {
+        scannedCount++;
+        
         if (value && value.last_modified) {
+            // Skip expired entries when determining latest sync
+            if (this._isEntryExpired(value)) {
+                expiredCount++;
+                continue;
+            }
+            
             if (!mostRecent || (new Date(value.last_modified) > new Date(mostRecent))) {
                 mostRecent = value.last_modified;
             }
         }
     }
+    
     this.lastSync = mostRecent;
-    console.log(`Discovered last sync timestamp: ${this.lastSync}`);
+    console.log(`Discovered last sync timestamp: ${this.lastSync} (scanned ${scannedCount} entries, excluded ${expiredCount} expired)`);
     return this.lastSync;
   }
 
@@ -774,6 +893,13 @@ class P2PDBClient {
       databaseEntries,
       lastSync,
       writerStats,
+      tombstoning: {
+        enabled: true,
+        cutoffDate: this._getTombstoneCutoffDate().toISOString(),
+        ageThresholdMs: this.tombstoneAgeMs,
+        ageThresholdDays: 10,
+        description: 'Entries older than 10 days are automatically tombstoned'
+      },
       memory: {
         rss: bytesToMB(memoryUsage.rss),
         heapTotal: bytesToMB(memoryUsage.heapTotal),
@@ -788,7 +914,8 @@ class P2PDBClient {
         downloadBlocks: this.downloadBlocks,
         streamHighWaterMark: this.streamHighWaterMark,
         disablePreFetch: this.disablePreFetch,
-        autoClearStorage: this.autoClearStorage
+        autoClearStorage: this.autoClearStorage,
+        tombstoningEnabled: true
       }
     };
   }
@@ -865,19 +992,26 @@ class P2PDBClient {
   }
 
   async _calculateInitialCount() {
-    console.log('Calculating initial database entry count...');
+    console.log('Calculating initial database entry count (excluding expired entries)...');
     let count = 0;
+    let expiredCount = 0;
+    const cutoffDate = this._getTombstoneCutoffDate();
     
     try {
       for await (const { key, value } of this.view.createReadStream()) {
         if (value) { // Only count non-null entries
+          // Check if entry is expired
+          if (this._isEntryExpired(value)) {
+            expiredCount++;
+            continue; // Don't count expired entries
+          }
           count++;
         }
       }
       
       this.activeEntriesCount = count;
       this.countInitialized = true;
-      console.log(`Initial database entry count: ${count}`);
+      console.log(`Initial database entry count: ${count} (excluded ${expiredCount} expired entries, cutoff: ${cutoffDate.toISOString()})`);
       return count;
     } catch (err) {
       console.error('Error calculating initial count:', err);

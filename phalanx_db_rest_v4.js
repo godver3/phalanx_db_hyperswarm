@@ -59,6 +59,8 @@ class PhalanxDBRestServerV4 {
     this.app.get('/health', async (req, res) => {
       try {
         const stats = await this.p2pClient.getStats();
+        const cutoffDate = this.p2pClient._getTombstoneCutoffDate();
+        
         res.json({
           status: 'healthy',
           version: 'v4',
@@ -67,6 +69,12 @@ class PhalanxDBRestServerV4 {
             entries: stats.databaseEntries,
             countInitialized: this.p2pClient.countInitialized,
             lastSync: stats.lastSync
+          },
+          tombstoning: {
+            enabled: true,
+            cutoffDate: cutoffDate.toISOString(),
+            ageThresholdDays: 10,
+            description: 'Entries older than 10 days are automatically tombstoned'
           },
           view: {
             version: this.p2pClient.view.version,
@@ -140,26 +148,42 @@ class PhalanxDBRestServerV4 {
                 last_modified: new Date().toISOString(),
                 expiry: serviceData.expiry,
               };
+              
+              // Skip entries that would be immediately expired
+              if (this.p2pClient._isEntryExpired(value)) {
+                console.log(`Rejecting new entry that is already expired: ${key}`);
+                continue;
+              }
+              
               entries.push({ key, value });
             }
           }
+          
+          const totalRequested = req.body.data.reduce((count, item) => count + Object.keys(item.services).length, 0);
+          const rejectedCount = totalRequested - entries.length;
           
           // Use bulk import for large datasets
           if (entries.length > 50) {
             console.log(`Using bulk import for ${entries.length} entries...`);
             await this.p2pClient.bulkImport(entries);
+            const message = rejectedCount > 0 
+              ? `Bulk imported ${entries.length} entries, rejected ${rejectedCount} expired entries`
+              : `Bulk imported ${entries.length} entries`;
             res.status(201).json({ 
               success: true, 
-              message: `Bulk imported ${entries.length} entries` 
+              message 
             });
           } else {
             // Use regular puts for small datasets
             for (const { key, value } of entries) {
               await this.p2pClient.put(key, value);
             }
+            const message = rejectedCount > 0 
+              ? `Created ${entries.length} entries, rejected ${rejectedCount} expired entries`
+              : `Created ${entries.length} entries`;
             res.status(201).json({ 
               success: true, 
-              message: `Created ${entries.length} entries` 
+              message
             });
           }
         } else {
@@ -175,6 +199,9 @@ class PhalanxDBRestServerV4 {
     this.app.put('/api/entries', async (req, res) => {
       try {
         if (req.body.data && Array.isArray(req.body.data)) {
+          let processedCount = 0;
+          let rejectedCount = 0;
+          
           for (const item of req.body.data) {
             const infohash = item.infohash;
             for (const [service, serviceData] of Object.entries(item.services)) {
@@ -184,10 +211,24 @@ class PhalanxDBRestServerV4 {
                 last_modified: new Date().toISOString(),
                 expiry: serviceData.expiry,
               };
+              
+              // Skip entries that would be immediately expired
+              if (this.p2pClient._isEntryExpired(value)) {
+                console.log(`Rejecting update for entry that is already expired: ${key}`);
+                rejectedCount++;
+                continue;
+              }
+              
               await this.p2pClient.put(key, value);
+              processedCount++;
             }
           }
-          res.status(200).json({ success: true, message: 'Entries updated' });
+          
+          const message = rejectedCount > 0 
+            ? `Updated ${processedCount} entries, rejected ${rejectedCount} expired entries`
+            : 'Entries updated';
+            
+          res.status(200).json({ success: true, message });
         } else {
           res.status(400).json({
             error: 'Invalid request format. Please provide a structured format with data array.'
@@ -213,6 +254,7 @@ class PhalanxDBRestServerV4 {
     this.app.get('/api/debug', async (req, res) => {
       try {
         const stats = await this.p2pClient.getStats();
+        const cutoffDate = this.p2pClient._getTombstoneCutoffDate();
         
         const peers = [];
         for (const conn of this.p2pClient.swarm.connections) {
@@ -231,12 +273,21 @@ class PhalanxDBRestServerV4 {
           v4Features: {
             architecture: 'Multi-writer Hypercore logs with Hyperbee view',
             discovery: 'Hyperswarm RPC',
-            accurateEntryCount: true
+            accurateEntryCount: true,
+            tombstoning: true
+          },
+          tombstoning: {
+            enabled: true,
+            cutoffDate: cutoffDate.toISOString(),
+            ageThresholdMs: this.p2pClient.tombstoneAgeMs,
+            ageThresholdDays: 10,
+            description: 'Entries older than 10 days are automatically tombstoned and excluded from syncs and API responses'
           },
           entryCount: {
             current: stats.databaseEntries,
             initialized: this.p2pClient.countInitialized,
-            accurate: this.p2pClient.countInitialized
+            accurate: this.p2pClient.countInitialized,
+            note: 'Count excludes tombstoned entries (older than 10 days)'
           },
           peers
         };
@@ -253,12 +304,19 @@ class PhalanxDBRestServerV4 {
     this.app.get('/api/stats/entries', async (req, res) => {
       try {
         const stats = await this.p2pClient.getStats();
+        const cutoffDate = this.p2pClient._getTombstoneCutoffDate();
         
         res.json({
           entries: {
             count: stats.databaseEntries,
             countInitialized: this.p2pClient.countInitialized,
-            accurateCount: this.p2pClient.countInitialized
+            accurateCount: this.p2pClient.countInitialized,
+            note: 'Count excludes tombstoned entries (older than 10 days)'
+          },
+          tombstoning: {
+            enabled: true,
+            cutoffDate: cutoffDate.toISOString(),
+            ageThresholdDays: 10
           },
           lastSync: stats.lastSync,
           writers: {
@@ -271,9 +329,28 @@ class PhalanxDBRestServerV4 {
         res.status(500).json({ error: err.message });
       }
     });
+
+    // Get tombstoning statistics
+    this.app.get('/api/stats/tombstoning', async (req, res) => {
+      try {
+        const stats = await this.p2pClient.getTombstoningStats();
+        
+        res.json({
+          ...stats,
+          performance: {
+            note: 'This endpoint scans all entries and may be slow for large databases',
+            recommendation: 'Use /api/stats/entries for faster entry counts'
+          },
+          timestamp: new Date().toISOString()
+        });
+      } catch (err) {
+        res.status(500).json({ error: err.message });
+      }
+    });
   }
 
   // Helper to convert flat entries to the legacy structured format
+  // Note: Expired entries are automatically filtered out by the P2P client's list() method
   toStructuredFormat(entries) {
     const infohashMap = new Map();
     for (const { key, value } of entries) {
