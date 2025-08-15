@@ -1,10 +1,11 @@
-# PhalanxDB - Distributed database build on Hyperswarm
+# PhalanxDB - Distributed database built on Hyperswarm
 
 A Node.js implementation with Express server integration built on Hyperswarm. PhalanxDB is designed for integration with cli_debrid and Riven, and is likely not useful in any other context.
 
 ## Features
 
 - Hyperswarm peer-to-peer database integration
+- Multi-writer Hypercore logs with Hyperbee view
 - Multi-service support: track the same infohash across different services
 - Cache management:
   - Two-state cache system: 'true' and 'false'
@@ -12,64 +13,45 @@ A Node.js implementation with Express server integration built on Hyperswarm. Ph
     - Cached items expire after 7 days from their last modification
     - Uncached items expire after 24 hours from their last modification
   - Cache status and expiry dates are preserved as provided
+- Tombstoning: Entries older than 10 days are automatically tombstoned and excluded from syncs and API responses
+- Accurate entry counting with incremental change tracking
+- Memory-optimized batching and indexing
 
 ## API Endpoints
 
-All endpoints require authentication using a Bearer token. The encryption key should be provided in the Authorization header.
-
-### Add Data
+### Health Check
 
 ```bash
-curl -X POST http://localhost:8888/data \
-  -H "Authorization: Bearer TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "infohash": "example_hash_123",
-    "cached": true,
-    "service": "real_debrid",
-    "last_modified": "2024-03-12T12:00:00Z",
-    "expiry": "2024-03-19T12:00:00Z"
-  }'
+curl http://localhost:8888/health
 ```
 
-**Data Validation Requirements:**
-- Required fields:
-  - `infohash`: must be a string
-  - `service`: must be a string
-    - Should typically be formatted as per the following list:
-      - real_debrid
-      - premiumize
-      - easy_debrid
-      - torbox
-    - Services will be normalized regardless to lowercase replacing spaces with underscores
-  - `cached`: must be a boolean (true or false)
-- Optional fields:
-  - `last_modified`: if provided, must be a valid ISO 8601 timestamp with Z suffix (UTC time)
-  - `expiry`: if provided, must be a valid ISO 8601 timestamp with Z suffix (UTC time)
-- Requests missing required fields or containing invalid data types will be rejected
+Returns system health information including database stats, tombstoning status, and swarm information.
 
-Note: All timestamps must be in UTC format (ISO 8601) with the 'Z' suffix indicating UTC timezone (e.g., "2024-03-12T12:00:00Z")
+### Get All Entries
 
-Note: No actual expiration logic is applied - in otherwise once added data is static. Expiration date and time can be used by clients to determine whether or not to consider the data valid
+```bash
+curl http://localhost:8888/api/entries
+```
+
+Returns all non-tombstoned entries in structured format.
 
 ### Get Specific Data by Infohash
 
 ```bash
 # Get data for a specific infohash (across all services)
-curl http://localhost:8888/data/example_hash_123 \
-  -H "Authorization: Bearer TOKEN"
+curl http://localhost:8888/api/entries/example_hash_123
 
 # Get data for a specific infohash and service
-curl http://localhost:8888/data/example_hash_123?service=real_debrid \
-  -H "Authorization: Bearer TOKEN"
+curl http://localhost:8888/api/entries/example_hash_123+real_debrid
 ```
+
+**Note**: The v4 API uses a different URL format where the service is part of the path parameter separated by `+` (e.g., `infohash+service`).
 
 Example Responses:
 
 1. When querying by infohash alone (all services):
 ```json
 {
-  "total": 2,
   "data": [
     {
       "infohash": "example_hash_123",
@@ -86,15 +68,13 @@ Example Responses:
         }
       }
     }
-  ],
-  "schema_version": "2.0"
+  ]
 }
 ```
 
 2. When querying with a specific service:
 ```json
 {
-  "total": 1,
   "data": [
     {
       "infohash": "example_hash_123",
@@ -106,40 +86,124 @@ Example Responses:
         }
       }
     }
-  ],
-  "schema_version": "2.0"
+  ]
 }
 ```
 
-Notes:
-- When querying by infohash alone, you'll receive all entries for that infohash across different services
-- When specifying a service parameter, you'll receive only the matching entry
-
-### Invalidate Data
+### Add/Update Data
 
 ```bash
-# Invalidate all data for a specific infohash
-curl -X DELETE http://localhost:8888/data/example_hash_123 \
-  -H "Authorization: Bearer TOKEN"
-
-# Invalidate data for a specific infohash and service
-curl -X DELETE "http://localhost:8888/data/example_hash_123?service=real_debrid" \
-  -H "Authorization: Bearer TOKEN"
+curl -X POST http://localhost:8888/api/entries \
+  -H "Content-Type: application/json" \
+  -d '{
+    "data": [
+      {
+        "infohash": "example_hash_123",
+        "services": {
+          "real_debrid": {
+            "cached": true,
+            "expiry": "2024-03-19T12:00:00Z"
+          },
+          "premiumize": {
+            "cached": false,
+            "expiry": "2024-03-13T11:00:00Z"
+          }
+        }
+      }
+    ]
+  }'
 ```
 
-Notes:
-- When invalidating without a service parameter, all data for the infohash is removed
-- When specifying a service, only that service's data is removed while preserving other services
-- If removing a service leaves no remaining services, the entire infohash entry is removed
+**Data Validation Requirements:**
+- Required fields:
+  - `infohash`: must be a string
+  - `services`: must be an object with service names as keys
+    - Service names should typically be formatted as per the following list:
+      - real_debrid
+      - premiumize
+      - easy_debrid
+      - torbox
+    - Services will be normalized regardless to lowercase replacing spaces with underscores
+  - `cached`: must be a boolean (true or false)
+- Optional fields:
+  - `expiry`: if provided, must be a valid ISO 8601 timestamp with Z suffix (UTC time)
+- Requests missing required fields or containing invalid data types will be rejected
+- Entries that are already expired will be automatically rejected
 
-### Debug Endpoint
+**Note**: The `last_modified` field is automatically set to the current timestamp when entries are created or updated.
+
+### Update Data
 
 ```bash
-curl http://localhost:8888/debug \
-  -H "Authorization: Bearer TOKEN"
+curl -X PUT http://localhost:8888/api/entries \
+  -H "Content-Type: application/json" \
+  -d '{
+    "data": [
+      {
+        "infohash": "example_hash_123",
+        "services": {
+          "real_debrid": {
+            "cached": true,
+            "expiry": "2024-03-19T12:00:00Z"
+          }
+        }
+      }
+    ]
+  }'
 ```
 
-The TOKEN should be set to the value of `ENCRYPTION_KEY` from the `.env` file. 
+Updates existing entries. Entries that are already expired will be automatically rejected.
+
+### Delete Data
+
+```bash
+# Delete a specific infohash+service combination
+curl -X DELETE http://localhost:8888/api/entries/example_hash_123+real_debrid
+```
+
+**Note**: The v4 API requires the full `infohash+service` key for deletion. There is no bulk deletion by infohash alone.
+
+### Debug Information
+
+```bash
+curl http://localhost:8888/api/debug
+```
+
+Returns comprehensive debug information including:
+- Database statistics
+- V4 features and architecture details
+- Tombstoning configuration
+- Entry counts (excluding tombstoned entries)
+- Peer information
+- Writer statistics
+
+### Entry Statistics
+
+```bash
+curl http://localhost:8888/api/stats/entries
+```
+
+Returns entry count and related statistics including:
+- Current entry count (excluding tombstoned entries)
+- Tombstoning configuration
+- Last sync information
+- Writer details
+
+### Tombstoning Statistics
+
+```bash
+curl http://localhost:8888/api/stats/tombstoning
+```
+
+Returns detailed tombstoning statistics. **Note**: This endpoint scans all entries and may be slow for large databases.
+
+## Important Notes
+
+- **Tombstoning**: Entries older than 10 days are automatically tombstoned and excluded from all API responses
+- **Expired Entries**: New entries that are already expired will be automatically rejected
+- **Bulk Operations**: The API supports bulk import for datasets larger than 50 entries
+- **URL Format**: Services are specified in the URL path as `infohash+service` rather than query parameters
+- **Structured Format**: All requests must use the structured format with a `data` array containing objects with `infohash` and `services` fields
 
 ## Links
 
